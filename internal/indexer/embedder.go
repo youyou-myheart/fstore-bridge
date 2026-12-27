@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -155,13 +156,16 @@ func (e *LocalHashEmbedder) Embed(_ context.Context, texts []string) ([][]float3
 	return out, nil
 }
 
-// OpenAIEmbedder calls any OpenAI-compatible POST /v1/embeddings endpoint.
+// OpenAIEmbedder calls any OpenAI-compatible POST /v1/embeddings endpoint with
+// automatic sub-batching and exponential backoff retries on HTTP 429/5xx.
 type OpenAIEmbedder struct {
-	Endpoint string
-	APIKey   string
-	Model    string
-	dim      int
-	Client   *http.Client
+	Endpoint     string
+	APIKey       string
+	Model        string
+	dim          int
+	MaxBatchSize int
+	MaxRetries   int
+	Client       *http.Client
 }
 
 func NewOpenAIEmbedder(endpoint, apiKey, model string, dim int) *OpenAIEmbedder {
@@ -172,17 +176,42 @@ func NewOpenAIEmbedder(endpoint, apiKey, model string, dim int) *OpenAIEmbedder 
 		dim = 1536
 	}
 	return &OpenAIEmbedder{
-		Endpoint: strings.TrimRight(endpoint, "/"),
-		APIKey:   apiKey,
-		Model:    model,
-		dim:      dim,
-		Client:   &http.Client{},
+		Endpoint:     strings.TrimRight(endpoint, "/"),
+		APIKey:       apiKey,
+		Model:        model,
+		dim:          dim,
+		MaxBatchSize: 64,
+		MaxRetries:   3,
+		Client:       &http.Client{Timeout: 30 * time.Second},
 	}
 }
 
 func (e *OpenAIEmbedder) Dim() int { return e.dim }
 
 func (e *OpenAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	bs := e.MaxBatchSize
+	if bs <= 0 {
+		bs = 64
+	}
+	out := make([][]float32, len(texts))
+	for start := 0; start < len(texts); start += bs {
+		end := start + bs
+		if end > len(texts) {
+			end = len(texts)
+		}
+		part, err := e.embedBatch(ctx, texts[start:end])
+		if err != nil {
+			return nil, err
+		}
+		copy(out[start:end], part)
+	}
+	return out, nil
+}
+
+func (e *OpenAIEmbedder) embedBatch(ctx context.Context, texts []string) ([][]float32, error) {
 	body, err := json.Marshal(map[string]any{
 		"model": e.Model,
 		"input": texts,
@@ -190,38 +219,62 @@ func (e *OpenAIEmbedder) Embed(ctx context.Context, texts []string) ([][]float32
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.Endpoint+"/v1/embeddings", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
+	retries := e.MaxRetries
+	if retries < 0 {
+		retries = 0
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if e.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+e.APIKey)
-	}
-	resp, err := e.Client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("embedding api HTTP %d", resp.StatusCode)
-	}
-	var parsed struct {
-		Data []struct {
-			Index     int       `json:"index"`
-			Embedding []float32 `json:"embedding"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return nil, err
-	}
-	out := make([][]float32, len(texts))
-	for _, d := range parsed.Data {
-		if d.Index >= 0 && d.Index < len(out) {
-			out[d.Index] = d.Embedding
+	var lastErr error
+	for attempt := 0; attempt <= retries; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(50*(1<<(attempt-1))) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoff):
+			}
 		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.Endpoint+"/v1/embeddings", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if e.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+e.APIKey)
+		}
+		resp, err := e.Client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("embedding api HTTP %d", resp.StatusCode)
+			continue
+		}
+		if resp.StatusCode >= 300 {
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("embedding api HTTP %d", resp.StatusCode)
+		}
+		var parsed struct {
+			Data []struct {
+				Index     int       `json:"index"`
+				Embedding []float32 `json:"embedding"`
+			} `json:"data"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&parsed)
+		_ = resp.Body.Close()
+		if decErr != nil {
+			return nil, decErr
+		}
+		out := make([][]float32, len(texts))
+		for _, d := range parsed.Data {
+			if d.Index >= 0 && d.Index < len(out) {
+				out[d.Index] = d.Embedding
+			}
+		}
+		return out, nil
 	}
-	return out, nil
+	return nil, lastErr
 }
 
 // ChunkText splits a document into overlapping UTF-8 rune chunks.

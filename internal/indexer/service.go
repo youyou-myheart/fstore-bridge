@@ -9,24 +9,28 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/youyou-myheart/fstore-rsm/pkg/httpx"
+	"github.com/youyou-myheart/fstore-rsm/pkg/storage"
 )
 
 // IndexRule configures automatic S3-to-VecDB indexing for a bucket/prefix.
 type IndexRule struct {
-	ID             string   `json:"id"`
-	SourceBucket   string   `json:"source_bucket"`
-	Prefix         string   `json:"prefix,omitempty"`
-	Extensions     []string `json:"extensions,omitempty"` // empty = all text-like files
-	ChunkSize      int      `json:"chunk_size,omitempty"`
-	ChunkOverlap   int      `json:"chunk_overlap,omitempty"`
-	TenantID       string   `json:"tenant_id,omitempty"`
-	Collection     string   `json:"collection,omitempty"`
-	Enabled        bool     `json:"enabled"`
+	ID           string   `json:"id"`
+	SourceBucket string   `json:"source_bucket"`
+	Prefix       string   `json:"prefix,omitempty"`
+	Extensions   []string `json:"extensions,omitempty"` // empty = all text-like files
+	ChunkSize    int      `json:"chunk_size,omitempty"`
+	ChunkOverlap int      `json:"chunk_overlap,omitempty"`
+	TenantID     string   `json:"tenant_id,omitempty"`
+	Collection   string   `json:"collection,omitempty"`
+	Enabled      bool     `json:"enabled"`
 }
 
 // FosChangeEvent mirrors fos/internal/meta.ChangeEvent JSON wire format.
@@ -45,19 +49,32 @@ type FosChangeEvent struct {
 	} `json:"object"`
 }
 
+// DLQEntry captures an event that failed after exhausting retries so it does not stall the rule cursor.
+type DLQEntry struct {
+	ID         string         `json:"id"`
+	RuleID     string         `json:"rule_id"`
+	Event      FosChangeEvent `json:"event"`
+	Error      string         `json:"error"`
+	Attempts   int            `json:"attempts"`
+	FailedAtMS int64          `json:"failed_at_ms"`
+}
+
 type RunSummary struct {
 	EventsScanned  int    `json:"events_scanned"`
 	IndexedObjects int    `json:"indexed_objects"`
 	IndexedChunks  int    `json:"indexed_chunks"`
 	DeletedObjects int    `json:"deleted_objects"`
 	DeletedChunks  int    `json:"deleted_chunks"`
+	DLQEnqueued    int    `json:"dlq_enqueued,omitempty"`
 	LastSeq        uint64 `json:"last_seq"`
 	SkippedStandby bool   `json:"skipped_standby,omitempty"`
 	Errors         int    `json:"errors"`
 }
 
 // Service consumes fos-meta /v1/events, fetches objects from fos-gateway,
-// chunks + embeds them, and synchronizes vectors & BM25 payloads into vecdb.
+// performs format-aware chunking + embedding via a concurrent worker pool with DLQ,
+// persists cursors/rules/chunkCounts in FStore FMeta KV (when configured),
+// and synchronizes vectors & BM25 payloads into vecdb.
 type Service struct {
 	fosMetaURL    string
 	fosGatewayURL string
@@ -66,18 +83,26 @@ type Service struct {
 	vecdbToken    string
 	embedder      Embedder
 	client        *http.Client
+	stateGroup    storage.Group // optional durable FMeta KV store
+	workers       int
+	maxRetries    int
+	enableDLQ     bool
+	mw            *httpx.Middleware
 
 	holderID string
 	leaseTTL time.Duration
 
 	mu          sync.Mutex
 	rules       map[string]IndexRule
-	cursors     map[string]uint64      // ruleID -> last processed event seq
-	chunkCounts map[string]int         // ruleID|bucket/key -> last chunk count indexed
+	cursors     map[string]uint64   // ruleID -> last processed event seq
+	chunkCounts map[string]int      // ruleID|bucket/key -> last chunk count indexed
+	dlq         map[string]DLQEntry // dlqID -> entry
 
+	reqSeq       atomic.Uint64
 	totalEvents  atomic.Uint64
 	totalIndexed atomic.Uint64
 	totalDeleted atomic.Uint64
+	totalDLQ     atomic.Uint64
 	totalErrors  atomic.Uint64
 }
 
@@ -89,6 +114,12 @@ type Config struct {
 	VecDBToken    string
 	Embedder      Embedder
 	HTTPClient    *http.Client
+	StateBackend  storage.Backend // optional durable FMeta KV backend for rules/cursors/chunkCounts/DLQ
+	StateRoute    string          // defaults to "fos-indexer-state"
+	Workers       int             // concurrent event processing workers (default 4)
+	MaxRetries    int             // per-event retries before failing/DLQ (default 0 in strict mode)
+	EnableDLQ     bool            // isolate poison-pill failures to DLQ instead of stalling cursor
+	HTTPConfig    httpx.Config    // optional auth / rate-limit / metrics config
 }
 
 func New(cfg Config) *Service {
@@ -100,7 +131,26 @@ func New(cfg Config) *Service {
 	if hc == nil {
 		hc = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &Service{
+	workers := cfg.Workers
+	if workers <= 0 {
+		workers = 4
+	}
+	retries := cfg.MaxRetries
+	if retries < 0 {
+		retries = 0
+	}
+	if cfg.HTTPConfig.Service == "" {
+		cfg.HTTPConfig.Service = "fos_indexer"
+	}
+	var sg storage.Group
+	if cfg.StateBackend != nil {
+		route := cfg.StateRoute
+		if route == "" {
+			route = "fos-indexer-state"
+		}
+		sg = cfg.StateBackend.Group([]byte(route))
+	}
+	s := &Service{
 		fosMetaURL:    strings.TrimRight(cfg.FosMetaURL, "/"),
 		fosGatewayURL: strings.TrimRight(cfg.FosGatewayURL, "/"),
 		fosToken:      cfg.FosToken,
@@ -108,10 +158,72 @@ func New(cfg Config) *Service {
 		vecdbToken:    cfg.VecDBToken,
 		embedder:      emb,
 		client:        hc,
+		stateGroup:    sg,
+		workers:       workers,
+		maxRetries:    retries,
+		enableDLQ:     cfg.EnableDLQ,
+		mw:            httpx.NewMiddleware(cfg.HTTPConfig),
 		rules:         make(map[string]IndexRule),
 		cursors:       make(map[string]uint64),
 		chunkCounts:   make(map[string]int),
+		dlq:           make(map[string]DLQEntry),
 	}
+	if sg != nil {
+		_ = s.ReloadState(context.Background())
+	}
+	return s
+}
+
+func (s *Service) nextStateReq(op string) string {
+	return fmt.Sprintf("idx-%s-%d-%d", op, time.Now().UnixNano(), s.reqSeq.Add(1))
+}
+
+// ReloadState loads durable rules, cursors, chunk counts, and DLQ entries from FStore FMeta KV.
+func (s *Service) ReloadState(ctx context.Context) error {
+	if s.stateGroup == nil {
+		return nil
+	}
+	rows, err := s.stateGroup.Scan(ctx, storage.ScanOptions{Limit: 1024})
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, row := range rows {
+		k := string(row.Key)
+		switch {
+		case strings.HasPrefix(k, "rule/"):
+			var r IndexRule
+			if json.Unmarshal(row.Value, &r) == nil && r.ID != "" {
+				s.rules[r.ID] = r
+			}
+		case strings.HasPrefix(k, "cursor/"):
+			id := strings.TrimPrefix(k, "cursor/")
+			if v, err := strconv.ParseUint(string(row.Value), 10, 64); err == nil {
+				if v > s.cursors[id] {
+					s.cursors[id] = v
+				}
+			}
+		case strings.HasPrefix(k, "chunks/"):
+			tk := strings.TrimPrefix(k, "chunks/")
+			if v, err := strconv.Atoi(string(row.Value)); err == nil {
+				s.chunkCounts[tk] = v
+			}
+		case strings.HasPrefix(k, "dlq/"):
+			var d DLQEntry
+			if json.Unmarshal(row.Value, &d) == nil && d.ID != "" {
+				s.dlq[d.ID] = d
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) persistKV(ctx context.Context, muts ...storage.Mutation) {
+	if s.stateGroup == nil || len(muts) == 0 {
+		return
+	}
+	_, _ = s.stateGroup.Write(ctx, s.nextStateReq("kv"), muts)
 }
 
 func (s *Service) EnableLeaderElection(holderID string, ttl time.Duration) {
@@ -135,6 +247,9 @@ func (s *Service) UpsertRule(r IndexRule) error {
 	s.mu.Lock()
 	s.rules[r.ID] = r
 	s.mu.Unlock()
+	if raw, err := json.Marshal(r); err == nil {
+		s.persistKV(context.Background(), storage.Mutation{Key: []byte("rule/" + r.ID), Value: raw})
+	}
 	return nil
 }
 
@@ -143,6 +258,10 @@ func (s *Service) DeleteRule(id string) {
 	delete(s.rules, id)
 	delete(s.cursors, id)
 	s.mu.Unlock()
+	s.persistKV(context.Background(),
+		storage.Mutation{Key: []byte("rule/" + id), Delete: true},
+		storage.Mutation{Key: []byte("cursor/" + id), Delete: true},
+	)
 }
 
 func (s *Service) ListRules() []IndexRule {
@@ -152,7 +271,68 @@ func (s *Service) ListRules() []IndexRule {
 	for _, r := range s.rules {
 		out = append(out, r)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+func (s *Service) ListDLQ() []DLQEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]DLQEntry, 0, len(s.dlq))
+	for _, d := range s.dlq {
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Event.Seq < out[j].Event.Seq })
+	return out
+}
+
+func (s *Service) recordDLQ(ctx context.Context, ruleID string, ev FosChangeEvent, attempts int, err error) {
+	id := fmt.Sprintf("%s-%d", ruleID, ev.Seq)
+	ent := DLQEntry{
+		ID:         id,
+		RuleID:     ruleID,
+		Event:      ev,
+		Error:      err.Error(),
+		Attempts:   attempts,
+		FailedAtMS: time.Now().UnixMilli(),
+	}
+	s.mu.Lock()
+	s.dlq[id] = ent
+	s.mu.Unlock()
+	s.totalDLQ.Add(1)
+	if raw, merr := json.Marshal(ent); merr == nil {
+		s.persistKV(ctx, storage.Mutation{Key: []byte("dlq/" + id), Value: raw})
+	}
+}
+
+// RetryDLQ replays all dead-lettered events and removes any that succeed.
+func (s *Service) RetryDLQ(ctx context.Context) (retried int, succeeded int) {
+	entries := s.ListDLQ()
+	for _, ent := range entries {
+		s.mu.Lock()
+		rule, ok := s.rules[ent.RuleID]
+		s.mu.Unlock()
+		if !ok {
+			continue
+		}
+		retried++
+		objTrackKey := rule.ID + "|" + ent.Event.Bucket + "/" + ent.Event.Key
+		var err error
+		switch ent.Event.EventType {
+		case "PUT":
+			_, err = s.indexObject(ctx, rule, ent.Event, objTrackKey)
+		case "DELETE":
+			_, err = s.deleteObjectVectors(ctx, rule, ent.Event.Bucket, ent.Event.Key, objTrackKey)
+		}
+		if err == nil {
+			succeeded++
+			s.mu.Lock()
+			delete(s.dlq, ent.ID)
+			s.mu.Unlock()
+			s.persistKV(ctx, storage.Mutation{Key: []byte("dlq/" + ent.ID), Delete: true})
+		}
+	}
+	return retried, succeeded
 }
 
 func (s *Service) doFosReq(req *http.Request) (*http.Response, error) {
@@ -213,6 +393,42 @@ func chunkRecordID(ruleID, bucket, key string, idx int) string {
 	return fmt.Sprintf("fos:%s:%s:%s#c%04d", ruleID, bucket, key, idx)
 }
 
+func (s *Service) processEventWithRetry(ctx context.Context, rule IndexRule, ev FosChangeEvent) (indexedObjs, indexedChunks, delObjs, delChunks int, dlq bool, err error) {
+	objTrackKey := rule.ID + "|" + ev.Bucket + "/" + ev.Key
+	attempts := s.maxRetries + 1
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 {
+			backoff := time.Duration(25*(1<<(attempt-2))) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return 0, 0, 0, 0, false, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+		switch ev.EventType {
+		case "PUT":
+			n, ierr := s.indexObject(ctx, rule, ev, objTrackKey)
+			if ierr == nil {
+				return 1, n, 0, 0, false, nil
+			}
+			err = ierr
+		case "DELETE":
+			n, derr := s.deleteObjectVectors(ctx, rule, ev.Bucket, ev.Key, objTrackKey)
+			if derr == nil {
+				return 0, 0, 1, n, false, nil
+			}
+			err = derr
+		default:
+			return 0, 0, 0, 0, false, nil
+		}
+	}
+	if s.enableDLQ {
+		s.recordDLQ(ctx, rule.ID, ev, attempts, err)
+		return 0, 0, 0, 0, true, err
+	}
+	return 0, 0, 0, 0, false, err
+}
+
 func (s *Service) RunOnce(ctx context.Context, limit int) (RunSummary, error) {
 	ok, err := s.acquireLease(ctx)
 	if err != nil {
@@ -257,46 +473,101 @@ func (s *Service) RunOnce(ctx context.Context, limit int) (RunSummary, error) {
 		_ = json.NewDecoder(resp.Body).Decode(&payload)
 		_ = resp.Body.Close()
 
+		if len(payload.Events) == 0 {
+			continue
+		}
+
+		// Partition matching events by object key so updates to the same key remain strictly ordered,
+		// while distinct objects run concurrently across the worker pool!
+		var matched []FosChangeEvent
+		maxSeq := cursor
 		for _, ev := range payload.Events {
 			summary.EventsScanned++
 			s.totalEvents.Add(1)
+			if ev.Seq > maxSeq {
+				maxSeq = ev.Seq
+			}
 			if ev.Bucket != rule.SourceBucket || (rule.Prefix != "" && !strings.HasPrefix(ev.Key, rule.Prefix)) || !matchExtension(ev.Key, rule.Extensions) {
-				cursor = ev.Seq
 				continue
 			}
+			matched = append(matched, ev)
+		}
 
-			objTrackKey := rule.ID + "|" + ev.Bucket + "/" + ev.Key
-			switch ev.EventType {
-			case "PUT":
-				nChunks, idxErr := s.indexObject(ctx, rule, ev, objTrackKey)
-				if idxErr != nil {
-					summary.Errors++
-					s.totalErrors.Add(1)
-					break
+		if len(matched) > 0 {
+			// Group by key to preserve per-object PUT/DELETE ordering across concurrent workers.
+			byKey := make(map[string][]FosChangeEvent)
+			var keyOrder []string
+			for _, ev := range matched {
+				k := ev.Bucket + "/" + ev.Key
+				if _, exists := byKey[k]; !exists {
+					keyOrder = append(keyOrder, k)
 				}
-				cursor = ev.Seq
-				summary.IndexedObjects++
-				summary.IndexedChunks += nChunks
-				s.totalIndexed.Add(uint64(nChunks))
-			case "DELETE":
-				nDel, delErr := s.deleteObjectVectors(ctx, rule, ev.Bucket, ev.Key, objTrackKey)
-				if delErr != nil {
-					summary.Errors++
-					s.totalErrors.Add(1)
-					break
+				byKey[k] = append(byKey[k], ev)
+			}
+
+			nWorkers := s.workers
+			if nWorkers > len(keyOrder) {
+				nWorkers = len(keyOrder)
+			}
+			jobCh := make(chan []FosChangeEvent, len(keyOrder))
+			for _, k := range keyOrder {
+				jobCh <- byKey[k]
+			}
+			close(jobCh)
+
+			var sumMu sync.Mutex
+			var minFailedSeq uint64
+			var wg sync.WaitGroup
+			for w := 0; w < nWorkers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for evs := range jobCh {
+						for _, ev := range evs {
+							ioObj, ioCh, doObj, doCh, dlq, perr := s.processEventWithRetry(ctx, rule, ev)
+							sumMu.Lock()
+							if perr != nil {
+								summary.Errors++
+								s.totalErrors.Add(1)
+								if dlq {
+									summary.DLQEnqueued++
+								} else if minFailedSeq == 0 || ev.Seq < minFailedSeq {
+									minFailedSeq = ev.Seq
+								}
+							} else {
+								summary.IndexedObjects += ioObj
+								summary.IndexedChunks += ioCh
+								summary.DeletedObjects += doObj
+								summary.DeletedChunks += doCh
+								s.totalIndexed.Add(uint64(ioCh))
+								s.totalDeleted.Add(uint64(doCh))
+							}
+							sumMu.Unlock()
+							if perr != nil && !dlq {
+								break
+							}
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			if minFailedSeq > 0 {
+				// Strict mode: hold cursor strictly before the lowest failed seq so it retries next cycle.
+				if minFailedSeq-1 < maxSeq {
+					maxSeq = minFailedSeq - 1
 				}
-				cursor = ev.Seq
-				summary.DeletedObjects++
-				summary.DeletedChunks += nDel
-				s.totalDeleted.Add(uint64(nDel))
-			default:
-				cursor = ev.Seq
 			}
 		}
 
+		// Advance durable cursor watermark (poison-pill events were isolated to DLQ).
+		cursor = maxSeq
 		s.mu.Lock()
 		s.cursors[rule.ID] = cursor
 		s.mu.Unlock()
+		s.persistKV(ctx, storage.Mutation{
+			Key:   []byte("cursor/" + rule.ID),
+			Value: []byte(strconv.FormatUint(cursor, 10)),
+		})
 		if cursor > summary.LastSeq {
 			summary.LastSeq = cursor
 		}
@@ -325,7 +596,11 @@ func (s *Service) indexObject(ctx context.Context, rule IndexRule, ev FosChangeE
 	if err != nil {
 		return 0, err
 	}
-	chunks := ChunkText(string(raw), rule.ChunkSize, rule.ChunkOverlap)
+	ct := ev.Object.ContentType
+	if ct == "" {
+		ct = gresp.Header.Get("Content-Type")
+	}
+	chunks := ChunkDocument(ev.Key, ct, raw, rule.ChunkSize, rule.ChunkOverlap)
 	if len(chunks) == 0 {
 		return 0, nil
 	}
@@ -348,7 +623,7 @@ func (s *Service) indexObject(ctx context.Context, rule IndexRule, ev FosChangeE
 				"key":          ev.Key,
 				"version_id":   ev.VersionID,
 				"etag":         ev.Object.ETag,
-				"content_type": ev.Object.ContentType,
+				"content_type": ct,
 				"chunk_index":  strconv.Itoa(i),
 				"chunk_total":  strconv.Itoa(len(chunks)),
 				"body":         ch,
@@ -359,11 +634,14 @@ func (s *Service) indexObject(ctx context.Context, rule IndexRule, ev FosChangeE
 		return 0, err
 	}
 
-	// Clean up stale trailing chunks if an updated object shrank.
 	s.mu.Lock()
 	prevCount := s.chunkCounts[trackKey]
 	s.chunkCounts[trackKey] = len(chunks)
 	s.mu.Unlock()
+	s.persistKV(ctx, storage.Mutation{
+		Key:   []byte("chunks/" + trackKey),
+		Value: []byte(strconv.Itoa(len(chunks))),
+	})
 	for i := len(chunks); i < prevCount; i++ {
 		_ = s.vecdbDelete(ctx, rule, chunkRecordID(rule.ID, ev.Bucket, ev.Key, i), fmt.Sprintf("fosidx-trim-%d-%d", ev.Seq, i))
 	}
@@ -375,6 +653,7 @@ func (s *Service) deleteObjectVectors(ctx context.Context, rule IndexRule, bucke
 	prevCount := s.chunkCounts[trackKey]
 	delete(s.chunkCounts, trackKey)
 	s.mu.Unlock()
+	s.persistKV(ctx, storage.Mutation{Key: []byte("chunks/" + trackKey), Delete: true})
 	if prevCount == 0 {
 		prevCount = 1
 	}
@@ -515,7 +794,9 @@ func (s *Service) Handler() http.Handler {
 		fmt.Fprintf(w, "fos_indexer_events_scanned_total %d\n", s.totalEvents.Load())
 		fmt.Fprintf(w, "fos_indexer_chunks_indexed_total %d\n", s.totalIndexed.Load())
 		fmt.Fprintf(w, "fos_indexer_chunks_deleted_total %d\n", s.totalDeleted.Load())
+		fmt.Fprintf(w, "fos_indexer_dlq_enqueued_total %d\n", s.totalDLQ.Load())
 		fmt.Fprintf(w, "fos_indexer_errors_total %d\n", s.totalErrors.Load())
+		s.mw.WritePrometheusMetrics(w)
 	})
 	mux.HandleFunc("GET /v1/rules", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"rules": s.ListRules()})
@@ -536,6 +817,13 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v1/rules/{id}", func(w http.ResponseWriter, r *http.Request) {
 		s.DeleteRule(r.PathValue("id"))
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /v1/dlq", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"entries": s.ListDLQ()})
+	})
+	mux.HandleFunc("POST /v1/dlq/retry", func(w http.ResponseWriter, r *http.Request) {
+		retried, ok := s.RetryDLQ(r.Context())
+		_ = json.NewEncoder(w).Encode(map[string]any{"retried": retried, "succeeded": ok})
 	})
 	mux.HandleFunc("POST /v1/index/run-once", func(w http.ResponseWriter, r *http.Request) {
 		sum, err := s.RunOnce(r.Context(), 256)
@@ -564,5 +852,5 @@ func (s *Service) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(raw)
 	})
-	return mux
+	return s.mw.Wrap(mux)
 }

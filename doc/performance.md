@@ -20,3 +20,14 @@
 
 ## 三、真实 9 节点 FStore 集群实测
 - `TestLiveFStoreFosToFFSZeroCopy` 在 9 节点 FStore（5 `chunk_server` + 3 `fmeta` + 1 `fmaster`）上写入两段真实 Frozen Blob（合计 3,800 B），完成 S3→FFS 投影、跨 Chunk 零拷贝直读校验与 FFS→S3 反向导出，总耗时仅 **40 ms**，`DataBytesCopied == 0`。
+
+
+---
+
+## v2 实测结果（Apple M1, Go 1.24.4）
+
+| 基准项 | v2 实测 | 内存/分配 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `BenchmarkFFSProtobufCodec-8` | `211.0 ns/op` | `280 B / 7 allocs` | 零依赖 `InodeAttrPB` 线格式编解码 |
+| `BenchmarkZeroCopyReadProjectedFile-8` | `1,045 ns/op` | `8,320 B / 6 allocs` | LRU 缓存命中，0 FMeta KV RPC |
+| `BenchmarkLocalHashEmbedder-8` | `19,063 ns/op` | `2,144 B / 5 allocs` | 准入实测 `169,737 docs/s` |

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -15,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/youyou-myheart/fstore-rsm/pkg/httpx"
+	"github.com/youyou-myheart/fstore-rsm/pkg/lru"
 	"github.com/youyou-myheart/fstore-rsm/pkg/storage"
 )
 
@@ -22,6 +25,7 @@ const (
 	// FFS fixed 64 MiB logical chunk slot size (matches FFS/docs/metadata_schema.md).
 	LogicalSlotSize uint64 = 64 << 20
 	RootIno         uint64 = 1
+	inoRangeSize    uint64 = 1024
 )
 
 // FosBlobExtent mirrors fos/internal/meta.BlobExtent.
@@ -69,8 +73,6 @@ type FFSDentry struct {
 }
 
 // FFSExtent mirrors FFS proto/ffs_meta.proto ExtentPB (stored in ino:<be64(ino)>/ext/<be64(slot)>/<be64(gen)>).
-// Every extent strictly stays inside a single 64 MiB logical slot and points directly
-// to an immutable FStore Frozen Chunk (zero data copy).
 type FFSExtent struct {
 	FileOffset      uint64 `json:"file_offset"`
 	Length          uint64 `json:"length"`
@@ -86,12 +88,15 @@ type FFSExtent struct {
 }
 
 type BridgeStats struct {
-	ProjectedFiles       uint64 `json:"projected_files"`
-	ExportedObjects      uint64 `json:"exported_objects"`
-	ZeroCopyBytesMapped  uint64 `json:"zero_copy_bytes_mapped"`
-	DataBytesCopied      uint64 `json:"data_bytes_copied"` // Always 0!
-	ZeroCopyReadsServed  uint64 `json:"zero_copy_reads_served"`
-	ZeroCopyBytesRead    uint64 `json:"zero_copy_bytes_read"`
+	ProjectedFiles      uint64    `json:"projected_files"`
+	UnprojectedFiles    uint64    `json:"unprojected_files"`
+	ExportedObjects     uint64    `json:"exported_objects"`
+	ZeroCopyBytesMapped uint64    `json:"zero_copy_bytes_mapped"`
+	DataBytesCopied     uint64    `json:"data_bytes_copied"` // Always 0!
+	ZeroCopyReadsServed uint64    `json:"zero_copy_reads_served"`
+	ZeroCopyBytesRead   uint64    `json:"zero_copy_bytes_read"`
+	CacheStats          lru.Stats `json:"cache_stats"`
+	MetaFormat          string    `json:"meta_format"`
 }
 
 type cachedFileMeta struct {
@@ -99,35 +104,63 @@ type cachedFileMeta struct {
 	extents []FFSExtent
 }
 
+// Options configures metadata wire format, LRU budget, and HTTP middleware.
+type Options struct {
+	MetaFormat MetaFormat   // FormatProtobuf (default) or FormatJSON
+	CacheItems int          // LRU metadata cache item cap (default 4096)
+	HTTPConfig httpx.Config // optional auth/rate-limit/metrics config
+}
+
 // Bridge implements a zero-copy dual-protocol metadata & read view between
-// fos (S3 Object Storage) and FFS (POSIX Parallel File System) sharing the same FStore backend.
+// fos (S3 Object Storage) and FFS (POSIX Parallel File System) sharing the same FStore backend,
+// using distributed FMeta CAS Inode range allocation, wire-compatible FFS Protobuf encoding,
+// shared Blob reference counting, and LRU-cached zero-copy chunk reads.
 type Bridge struct {
-	backend storage.Backend
-	fosMeta storage.Group // reads/writes fos metadata if sharing the same backend
+	backend    storage.Backend
+	fosMeta    storage.Group
+	inoAlloc   storage.Group
+	refGroup   storage.Group
+	metaFormat MetaFormat
+	fileCache  *lru.Cache[string, cachedFileMeta]
+	mw         *httpx.Middleware
+	httpClient *http.Client
 
 	mu                  sync.Mutex
-	cacheMu             sync.RWMutex
-	fileCache           map[string]cachedFileMeta // immutable path -> (inode, sorted extents)
-	cacheMax            int
-	nextIno             atomic.Uint64
+	inoNext             uint64
+	inoLimit            uint64
 	reqSeq              atomic.Uint64
 	projectedFiles      atomic.Uint64
+	unprojectedFiles    atomic.Uint64
 	exportedObjects     atomic.Uint64
 	zeroCopyBytesMapped atomic.Uint64
 	zeroCopyReads       atomic.Uint64
 	zeroCopyBytesRead   atomic.Uint64
-	cacheHits           atomic.Uint64
 }
 
-func New(backend storage.Backend) *Bridge {
-	b := &Bridge{
-		backend:   backend,
-		fosMeta:   backend.Group([]byte("fos-v1")),
-		fileCache: make(map[string]cachedFileMeta),
-		cacheMax:  4096,
+func New(backend storage.Backend, opts ...Options) *Bridge {
+	o := Options{MetaFormat: FormatProtobuf, CacheItems: 4096}
+	if len(opts) > 0 {
+		if opts[0].MetaFormat != "" {
+			o.MetaFormat = opts[0].MetaFormat
+		}
+		if opts[0].CacheItems > 0 {
+			o.CacheItems = opts[0].CacheItems
+		}
+		o.HTTPConfig = opts[0].HTTPConfig
 	}
-	b.nextIno.Store(100)
-	return b
+	if o.HTTPConfig.Service == "" {
+		o.HTTPConfig.Service = "fos_ffs_bridge"
+	}
+	return &Bridge{
+		backend:    backend,
+		fosMeta:    backend.Group([]byte("fos-v1")),
+		inoAlloc:   backend.Group([]byte("ffs-ino-alloc")),
+		refGroup:   backend.Group([]byte("ffs-blob-refs")),
+		metaFormat: o.MetaFormat,
+		fileCache:  lru.New[string, cachedFileMeta](o.CacheItems, 0),
+		mw:         httpx.NewMiddleware(o.HTTPConfig),
+		httpClient: &http.Client{Timeout: 15 * time.Second},
+	}
 }
 
 func be64(v uint64) string { return fmt.Sprintf("%016x", v) }
@@ -143,6 +176,130 @@ func (b *Bridge) dirGroup(dirIno uint64) storage.Group {
 
 func (b *Bridge) nextReq(op string) string {
 	return fmt.Sprintf("bridge-%s-%d-%d", op, time.Now().UnixNano(), b.reqSeq.Add(1))
+}
+
+func (b *Bridge) encodeInode(in FFSInode) []byte {
+	if b.metaFormat == FormatJSON {
+		raw, _ := json.Marshal(in)
+		return raw
+	}
+	return MarshalInodePB(in)
+}
+
+func (b *Bridge) encodeDentry(d FFSDentry) []byte {
+	if b.metaFormat == FormatJSON {
+		raw, _ := json.Marshal(d)
+		return raw
+	}
+	return MarshalDentryPB(d)
+}
+
+func (b *Bridge) encodeExtent(ex FFSExtent) []byte {
+	if b.metaFormat == FormatJSON {
+		raw, _ := json.Marshal(ex)
+		return raw
+	}
+	return MarshalExtentPB(ex)
+}
+
+// allocInoLocked reserves globally unique Inode ranges of 1024 via FMeta CAS
+// so restarts and multi-instance bridges never collide on Inode numbers.
+func (b *Bridge) allocInoLocked(ctx context.Context) (uint64, error) {
+	if b.inoNext < b.inoLimit {
+		v := b.inoNext
+		b.inoNext++
+		return v, nil
+	}
+	key := []byte("next_ino")
+	for attempt := 0; attempt < 8; attempt++ {
+		raw, exists, err := b.inoAlloc.Get(ctx, key)
+		if err != nil {
+			return 0, err
+		}
+		var base uint64 = 100
+		cmp := storage.Compare{Key: key}
+		if exists {
+			if parsed, perr := strconv.ParseUint(string(raw), 10, 64); perr == nil && parsed >= 100 {
+				base = parsed
+			}
+			cmp.Exists = storage.BoolPtr(true)
+			cmp.Value = raw
+			cmp.CompareValue = true
+		} else {
+			cmp.Exists = storage.BoolPtr(false)
+		}
+		nextBase := base + inoRangeSize
+		res, err := b.inoAlloc.ConditionalWrite(ctx, b.nextReq("ino-alloc"),
+			[]storage.Compare{cmp},
+			[]storage.Mutation{{Key: key, Value: []byte(strconv.FormatUint(nextBase, 10))}},
+			nil,
+		)
+		if err != nil {
+			return 0, err
+		}
+		if res.Matched {
+			b.inoNext = base + 1
+			b.inoLimit = nextBase
+			return base, nil
+		}
+	}
+	return 0, storage.ErrConflict
+}
+
+// adjustBlobRef atomically increments/decrements the shared cross-protocol reference count for a Blob.
+func (b *Bridge) adjustBlobRef(ctx context.Context, tier string, seqID uint64, delta int64) (int64, error) {
+	if tier == "" {
+		tier = string(storage.TierHot)
+	}
+	key := []byte(fmt.Sprintf("ref/%s/%016x", tier, seqID))
+	for attempt := 0; attempt < 8; attempt++ {
+		raw, exists, err := b.refGroup.Get(ctx, key)
+		if err != nil {
+			return 0, err
+		}
+		var cur int64
+		cmp := storage.Compare{Key: key}
+		if exists {
+			cur, _ = strconv.ParseInt(string(raw), 10, 64)
+			cmp.Exists = storage.BoolPtr(true)
+			cmp.Value = raw
+			cmp.CompareValue = true
+		} else {
+			cmp.Exists = storage.BoolPtr(false)
+		}
+		next := cur + delta
+		if next < 0 {
+			next = 0
+		}
+		var mut storage.Mutation
+		if next == 0 {
+			mut = storage.Mutation{Key: key, Delete: true}
+		} else {
+			mut = storage.Mutation{Key: key, Value: []byte(strconv.FormatInt(next, 10))}
+		}
+		res, err := b.refGroup.ConditionalWrite(ctx, b.nextReq("blob-ref"), []storage.Compare{cmp}, []storage.Mutation{mut}, nil)
+		if err != nil {
+			return 0, err
+		}
+		if res.Matched {
+			return next, nil
+		}
+	}
+	return 0, storage.ErrConflict
+}
+
+// BlobRefCount returns the current cross-protocol reference count for a shared FStore Blob.
+func (b *Bridge) BlobRefCount(ctx context.Context, tier storage.Tier, seqID uint64) (int64, error) {
+	t := string(tier)
+	if t == "" {
+		t = string(storage.TierHot)
+	}
+	raw, ok, err := b.refGroup.Get(ctx, []byte(fmt.Sprintf("ref/%s/%016x", t, seqID)))
+	if err != nil || !ok {
+		return 0, err
+	}
+	v, _ := strconv.ParseInt(string(raw), 10, 64)
+	return v, nil
 }
 
 // EnsureRoot initializes FFS root inode 1 if absent.
@@ -163,9 +320,8 @@ func (b *Bridge) EnsureRoot(ctx context.Context) error {
 		Immutable: true,
 		MtimeNS:   uint64(time.Now().UnixNano()),
 	}
-	raw, _ := json.Marshal(root)
 	_, err = b.inoGroup(RootIno).Write(ctx, b.nextReq("root"), []storage.Mutation{
-		{Key: []byte("attr"), Value: raw},
+		{Key: []byte("attr"), Value: b.encodeInode(root)},
 	})
 	return err
 }
@@ -185,14 +341,17 @@ func (b *Bridge) ensureDirPath(ctx context.Context, parts []string) (uint64, err
 			return 0, err
 		}
 		if ok {
-			var de FFSDentry
-			if err := json.Unmarshal(raw, &de); err != nil {
+			de, err := UnmarshalDentry(raw)
+			if err != nil {
 				return 0, err
 			}
 			cur = de.ChildIno
 			continue
 		}
-		childIno := b.nextIno.Add(1)
+		childIno, err := b.allocInoLocked(ctx)
+		if err != nil {
+			return 0, err
+		}
 		ino := FFSInode{
 			Ino:       childIno,
 			FileType:  "DIRECTORY",
@@ -202,15 +361,13 @@ func (b *Bridge) ensureDirPath(ctx context.Context, parts []string) (uint64, err
 			Immutable: true,
 			MtimeNS:   uint64(time.Now().UnixNano()),
 		}
-		inoRaw, _ := json.Marshal(ino)
 		if _, err := b.inoGroup(childIno).Write(ctx, b.nextReq("mkdir-ino"), []storage.Mutation{
-			{Key: []byte("attr"), Value: inoRaw},
+			{Key: []byte("attr"), Value: b.encodeInode(ino)},
 		}); err != nil {
 			return 0, err
 		}
-		deRaw, _ := json.Marshal(FFSDentry{ChildIno: childIno, FileType: "DIRECTORY"})
 		if _, err := dg.Write(ctx, b.nextReq("mkdir-de"), []storage.Mutation{
-			{Key: []byte("d/" + seg), Value: deRaw},
+			{Key: []byte("d/" + seg), Value: b.encodeDentry(FFSDentry{ChildIno: childIno, FileType: "DIRECTORY"})},
 		}); err != nil {
 			return 0, err
 		}
@@ -221,7 +378,8 @@ func (b *Bridge) ensureDirPath(ctx context.Context, parts []string) (uint64, err
 
 // ProjectObjectToFFS maps a fos ObjectMeta into an immutable FFS POSIX file under
 // /<mountPrefix>/<object.Key> with ZERO data copy, resolving each fos BlobExtent
-// directly to FStore 128-bit Frozen Chunk IDs split along FFS 64 MiB logical slots.
+// directly to FStore 128-bit Frozen Chunk IDs split along FFS 64 MiB logical slots,
+// and incrementing shared Blob reference counts.
 func (b *Bridge) ProjectObjectToFFS(ctx context.Context, mountPrefix string, obj FosObjectMeta) (FFSInode, []FFSExtent, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -242,6 +400,7 @@ func (b *Bridge) ProjectObjectToFFS(ctx context.Context, mountPrefix string, obj
 	var ffsExtents []FFSExtent
 	var fileOff uint64
 	var gen uint64
+	referencedBlobs := make(map[string]uint64) // "tier|seq" -> seq
 
 	for _, ext := range obj.Extents {
 		seqID, err := strconv.ParseUint(ext.BlobID, 10, 64)
@@ -256,8 +415,8 @@ func (b *Bridge) ProjectObjectToFFS(ctx context.Context, mountPrefix string, obj
 		if err != nil {
 			return FFSInode{}, nil, fmt.Errorf("list blob %d chunks: %w", seqID, err)
 		}
+		referencedBlobs[string(tier)+"|"+ext.BlobID] = seqID
 
-		// Map [ext.Offset, ext.Offset+ext.Length) across the Blob's physical Chunks.
 		reqStart := uint64(ext.Offset)
 		reqEnd := uint64(ext.Offset + ext.Length)
 		var blobPos uint64
@@ -279,7 +438,6 @@ func (b *Bridge) ProjectObjectToFFS(ctx context.Context, mountPrefix string, obj
 			rem := cTakeEnd - cOff
 			chunkIDStr := normalizeChunkID(ch.ID)
 
-			// Split across FFS 64 MiB logical slot boundaries so no Extent crosses a slot!
 			for rem > 0 {
 				slotIdx := fileOff / LogicalSlotSize
 				slotEnd := (slotIdx + 1) * LogicalSlotSize
@@ -307,7 +465,10 @@ func (b *Bridge) ProjectObjectToFFS(ctx context.Context, mountPrefix string, obj
 		}
 	}
 
-	ino := b.nextIno.Add(1)
+	ino, err := b.allocInoLocked(ctx)
+	if err != nil {
+		return FFSInode{}, nil, err
+	}
 	attr := FFSInode{
 		Ino:          ino,
 		FileType:     "REGULAR",
@@ -320,22 +481,24 @@ func (b *Bridge) ProjectObjectToFFS(ctx context.Context, mountPrefix string, obj
 		SourceBucket: obj.Bucket,
 		SourceKey:    obj.Key,
 	}
-	attrRaw, _ := json.Marshal(attr)
 	muts := make([]storage.Mutation, 0, 1+len(ffsExtents))
-	muts = append(muts, storage.Mutation{Key: []byte("attr"), Value: attrRaw})
+	muts = append(muts, storage.Mutation{Key: []byte("attr"), Value: b.encodeInode(attr)})
 	for _, ex := range ffsExtents {
-		exRaw, _ := json.Marshal(ex)
 		exKey := fmt.Sprintf("ext/%s/%s", be64(ex.LogicalChunkIdx), be64(ex.CommitGen))
-		muts = append(muts, storage.Mutation{Key: []byte(exKey), Value: exRaw})
+		muts = append(muts, storage.Mutation{Key: []byte(exKey), Value: b.encodeExtent(ex)})
 	}
 	if _, err := b.inoGroup(ino).Write(ctx, b.nextReq("proj-ino"), muts); err != nil {
 		return FFSInode{}, nil, err
 	}
-	deRaw, _ := json.Marshal(FFSDentry{ChildIno: ino, FileType: "REGULAR"})
 	if _, err := b.dirGroup(parentIno).Write(ctx, b.nextReq("proj-de"), []storage.Mutation{
-		{Key: []byte("d/" + fileName), Value: deRaw},
+		{Key: []byte("d/" + fileName), Value: b.encodeDentry(FFSDentry{ChildIno: ino, FileType: "REGULAR"})},
 	}); err != nil {
 		return FFSInode{}, nil, err
+	}
+
+	for key, seqID := range referencedBlobs {
+		tier := strings.SplitN(key, "|", 2)[0]
+		_, _ = b.adjustBlobRef(ctx, tier, seqID, +1)
 	}
 
 	b.projectedFiles.Add(1)
@@ -344,28 +507,133 @@ func (b *Bridge) ProjectObjectToFFS(ctx context.Context, mountPrefix string, obj
 	return attr, ffsExtents, nil
 }
 
+// UnprojectPath removes a projected FFS POSIX file, invalidates cache, and decrements
+// shared FStore Blob RefCounts so safe GC can reclaim blobs once refcount hits 0.
+func (b *Bridge) UnprojectPath(ctx context.Context, ffsPath string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	clean := strings.Trim(path.Clean("/"+ffsPath), "/")
+	if clean == "" {
+		return errors.New("cannot unproject root")
+	}
+	parts := strings.Split(clean, "/")
+	parentPath := strings.Join(parts[:len(parts)-1], "/")
+	fileName := parts[len(parts)-1]
+
+	parentIno, err := b.ResolvePath(ctx, "/"+parentPath)
+	if err != nil {
+		return err
+	}
+	ino, err := b.ResolvePath(ctx, "/"+clean)
+	if err != nil {
+		return err
+	}
+	rows, _ := b.inoGroup(ino.Ino).Scan(ctx, storage.ScanOptions{Prefix: []byte("ext/"), Limit: 1024})
+	seen := make(map[string]uint64)
+	delMuts := []storage.Mutation{{Key: []byte("attr"), Delete: true}}
+	for _, r := range rows {
+		delMuts = append(delMuts, storage.Mutation{Key: r.Key, Delete: true})
+		if ex, uerr := UnmarshalExtent(r.Value); uerr == nil && ex.BlobSeqID != 0 {
+			seen[ex.Tier+"|"+strconv.FormatUint(ex.BlobSeqID, 10)] = ex.BlobSeqID
+		}
+	}
+	if _, err := b.dirGroup(parentIno.Ino).Write(ctx, b.nextReq("unproj-de"), []storage.Mutation{
+		{Key: []byte("d/" + fileName), Delete: true},
+	}); err != nil {
+		return err
+	}
+	_, _ = b.inoGroup(ino.Ino).Write(ctx, b.nextReq("unproj-ino"), delMuts)
+	for k, seqID := range seen {
+		tier := strings.SplitN(k, "|", 2)[0]
+		_, _ = b.adjustBlobRef(ctx, tier, seqID, -1)
+	}
+	b.fileCache.Delete("/" + clean)
+	b.unprojectedFiles.Add(1)
+	return nil
+}
+
+// SyncFosEventsOnce consumes fos-meta /v1/events (PUT -> auto-project, DELETE -> auto-unproject)
+// to maintain a continuous live POSIX mirror of an S3 bucket.
+func (b *Bridge) SyncFosEventsOnce(ctx context.Context, fosMetaURL, fosToken, mountPrefix, bucket string, afterSeq uint64) (lastSeq uint64, projected int, unprojected int, err error) {
+	base := strings.TrimRight(fosMetaURL, "/")
+	evURL := fmt.Sprintf("%s/v1/events?after=%d&limit=256", base, afterSeq)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, evURL, nil)
+	if err != nil {
+		return afterSeq, 0, 0, err
+	}
+	if fosToken != "" {
+		req.Header.Set("X-Fos-Internal-Token", fosToken)
+	}
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return afterSeq, 0, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return afterSeq, 0, 0, fmt.Errorf("fos events HTTP %d", resp.StatusCode)
+	}
+	var evResp struct {
+		Events []struct {
+			Seq       uint64 `json:"seq"`
+			EventType string `json:"event_type"`
+			Bucket    string `json:"bucket"`
+			Key       string `json:"key"`
+		} `json:"events"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&evResp); err != nil {
+		return afterSeq, 0, 0, err
+	}
+	lastSeq = afterSeq
+	for _, ev := range evResp.Events {
+		if ev.Seq > lastSeq {
+			lastSeq = ev.Seq
+		}
+		if bucket != "" && ev.Bucket != bucket {
+			continue
+		}
+		switch ev.EventType {
+		case "PUT":
+			metaURL := fmt.Sprintf("%s/v1/buckets/%s/objects/%s", base, url.PathEscape(ev.Bucket), ev.Key)
+			mreq, _ := http.NewRequestWithContext(ctx, http.MethodGet, metaURL, nil)
+			if fosToken != "" {
+				mreq.Header.Set("X-Fos-Internal-Token", fosToken)
+			}
+			mresp, merr := b.httpClient.Do(mreq)
+			if merr != nil {
+				continue
+			}
+			if mresp.StatusCode < 300 {
+				var obj FosObjectMeta
+				if json.NewDecoder(mresp.Body).Decode(&obj) == nil && len(obj.Extents) > 0 {
+					if _, _, perr := b.ProjectObjectToFFS(ctx, mountPrefix, obj); perr == nil {
+						projected++
+					}
+				}
+			}
+			_ = mresp.Body.Close()
+		case "DELETE":
+			cleanKey := strings.TrimPrefix(path.Clean("/"+ev.Key), "/")
+			ffsPath := "/" + strings.TrimPrefix(path.Clean("/"+mountPrefix+"/"+cleanKey), "/")
+			if uerr := b.UnprojectPath(ctx, ffsPath); uerr == nil {
+				unprojected++
+			}
+		}
+	}
+	return lastSeq, projected, unprojected, nil
+}
+
 func (b *Bridge) putFileCache(cleanPath string, ino FFSInode, extents []FFSExtent) {
 	if !ino.Immutable {
 		return
 	}
 	cp := append([]FFSExtent(nil), extents...)
 	sort.Slice(cp, func(i, j int) bool { return cp[i].CommitGen < cp[j].CommitGen })
-	b.cacheMu.Lock()
-	if len(b.fileCache) >= b.cacheMax {
-		clear(b.fileCache)
-	}
-	b.fileCache[cleanPath] = cachedFileMeta{ino: ino, extents: cp}
-	b.cacheMu.Unlock()
+	b.fileCache.Put(cleanPath, cachedFileMeta{ino: ino, extents: cp}, int64(256+len(cp)*96))
 }
 
 func (b *Bridge) getFileCache(cleanPath string) (cachedFileMeta, bool) {
-	b.cacheMu.RLock()
-	v, ok := b.fileCache[cleanPath]
-	b.cacheMu.RUnlock()
-	if ok {
-		b.cacheHits.Add(1)
-	}
-	return v, ok
+	return b.fileCache.Get(cleanPath)
 }
 
 func normalizeChunkID(raw []byte) string {
@@ -387,8 +655,8 @@ func (b *Bridge) ResolvePath(ctx context.Context, ffsPath string) (FFSInode, err
 			if !ok {
 				return FFSInode{}, storage.ErrNotFound
 			}
-			var de FFSDentry
-			if err := json.Unmarshal(raw, &de); err != nil {
+			de, err := UnmarshalDentry(raw)
+			if err != nil {
 				return FFSInode{}, err
 			}
 			cur = de.ChildIno
@@ -401,11 +669,7 @@ func (b *Bridge) ResolvePath(ctx context.Context, ffsPath string) (FFSInode, err
 	if !ok {
 		return FFSInode{}, storage.ErrNotFound
 	}
-	var ino FFSInode
-	if err := json.Unmarshal(raw, &ino); err != nil {
-		return FFSInode{}, err
-	}
-	return ino, nil
+	return UnmarshalInode(raw)
 }
 
 func (b *Bridge) ListDir(ctx context.Context, ffsPath string) ([]string, error) {
@@ -429,7 +693,7 @@ func (b *Bridge) ListDir(ctx context.Context, ffsPath string) ([]string, error) 
 }
 
 // ReadFileZeroCopy reads [offset, offset+length) directly from FStore Frozen Chunks
-// using the projected FFS Extent metadata (no intermediate copy or gateway hop).
+// using LRU-cached FFS Extent metadata and 4 MiB chunked reads (safe against FStore's 8 MiB RPC limit).
 func (b *Bridge) ReadFileZeroCopy(ctx context.Context, ffsPath string, offset, length uint64) ([]byte, error) {
 	cleanPath := path.Clean("/" + ffsPath)
 	var ino FFSInode
@@ -453,8 +717,7 @@ func (b *Bridge) ReadFileZeroCopy(ctx context.Context, ffsPath string, offset, l
 		}
 		extents = make([]FFSExtent, 0, len(rows))
 		for _, r := range rows {
-			var ex FFSExtent
-			if json.Unmarshal(r.Value, &ex) == nil {
+			if ex, uerr := UnmarshalExtent(r.Value); uerr == nil {
 				extents = append(extents, ex)
 			}
 		}
@@ -472,6 +735,7 @@ func (b *Bridge) ReadFileZeroCopy(ctx context.Context, ffsPath string, offset, l
 
 	buf := make([]byte, length)
 	reqEnd := offset + length
+	const maxChunkRead = 4 << 20
 	for _, ex := range extents {
 		exStart := ex.FileOffset
 		exEnd := ex.FileOffset + ex.Length
@@ -497,17 +761,22 @@ func (b *Bridge) ReadFileZeroCopy(ctx context.Context, ffsPath string, offset, l
 			tier = storage.TierHot
 		}
 		cOff := ex.ChunkOffset + (ovStart - exStart)
-		data, err := b.backend.ReadChunk(ctx, tier, []byte(ex.ChunkID), cOff, n)
-		if err != nil {
-			// Fallback to raw 16-byte binary chunk ID if hex decoded.
-			if rawID, derr := hex.DecodeString(ex.ChunkID); derr == nil {
-				data, err = b.backend.ReadChunk(ctx, tier, rawID, cOff, n)
+		for done := uint64(0); done < n; done += maxChunkRead {
+			take := n - done
+			if take > maxChunkRead {
+				take = maxChunkRead
 			}
+			data, err := b.backend.ReadChunk(ctx, tier, []byte(ex.ChunkID), cOff+done, take)
+			if err != nil {
+				if rawID, derr := hex.DecodeString(ex.ChunkID); derr == nil {
+					data, err = b.backend.ReadChunk(ctx, tier, rawID, cOff+done, take)
+				}
+			}
+			if err != nil {
+				return nil, fmt.Errorf("read chunk %s: %w", ex.ChunkID, err)
+			}
+			copy(buf[dstStart+done:dstStart+done+uint64(len(data))], data)
 		}
-		if err != nil {
-			return nil, fmt.Errorf("read chunk %s: %w", ex.ChunkID, err)
-		}
-		copy(buf[dstStart:dstStart+uint64(len(data))], data)
 	}
 	b.zeroCopyReads.Add(1)
 	b.zeroCopyBytesRead.Add(uint64(len(buf)))
@@ -530,8 +799,7 @@ func (b *Bridge) ExportFFSToFosObject(ctx context.Context, ffsPath, destBucket, 
 	}
 	extents := make([]FFSExtent, 0, len(rows))
 	for _, r := range rows {
-		var ex FFSExtent
-		if json.Unmarshal(r.Value, &ex) == nil && !ex.IsHole {
+		if ex, uerr := UnmarshalExtent(r.Value); uerr == nil && !ex.IsHole {
 			extents = append(extents, ex)
 		}
 	}
@@ -548,7 +816,6 @@ func (b *Bridge) ExportFFSToFosObject(ctx context.Context, ffsPath, destBucket, 
 		if ex.Tier == string(storage.TierCold) {
 			storageClass = "GLACIER_EC"
 		}
-		// Compute logical offset within the Blob by summing prior chunk lengths if multi-chunk.
 		blobOff := ex.ChunkOffset
 		if chunks, cerr := b.backend.ListBlobChunks(ctx, storage.Tier(ex.Tier), ex.BlobSeqID); cerr == nil {
 			var acc uint64
@@ -585,11 +852,14 @@ func (b *Bridge) ExportFFSToFosObject(ctx context.Context, ffsPath, destBucket, 
 func (b *Bridge) Stats() BridgeStats {
 	return BridgeStats{
 		ProjectedFiles:      b.projectedFiles.Load(),
+		UnprojectedFiles:    b.unprojectedFiles.Load(),
 		ExportedObjects:     b.exportedObjects.Load(),
 		ZeroCopyBytesMapped: b.zeroCopyBytesMapped.Load(),
 		DataBytesCopied:     0,
 		ZeroCopyReadsServed: b.zeroCopyReads.Load(),
 		ZeroCopyBytesRead:   b.zeroCopyBytesRead.Load(),
+		CacheStats:          b.fileCache.Stats(),
+		MetaFormat:          string(b.metaFormat),
 	}
 }
 
@@ -597,6 +867,16 @@ func (b *Bridge) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"status":"ok","service":"fos-ffs-bridge"}`))
+	})
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		st := b.Stats()
+		fmt.Fprintf(w, "fos_ffs_bridge_projected_files_total %d\n", st.ProjectedFiles)
+		fmt.Fprintf(w, "fos_ffs_bridge_unprojected_files_total %d\n", st.UnprojectedFiles)
+		fmt.Fprintf(w, "fos_ffs_bridge_zero_copy_reads_total %d\n", st.ZeroCopyReadsServed)
+		fmt.Fprintf(w, "fos_ffs_bridge_cache_hits_total %d\n", st.CacheStats.Hits)
+		fmt.Fprintf(w, "fos_ffs_bridge_cache_misses_total %d\n", st.CacheStats.Misses)
+		b.mw.WritePrometheusMetrics(w)
 	})
 	mux.HandleFunc("GET /v1/stats", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(b.Stats())
@@ -616,6 +896,13 @@ func (b *Bridge) Handler() http.Handler {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"inode": ino, "extents": exts})
+	})
+	mux.HandleFunc("DELETE /v1/ffs/path", func(w http.ResponseWriter, r *http.Request) {
+		if err := b.UnprojectPath(r.Context(), r.URL.Query().Get("path")); err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /v1/export/ffs-to-fos", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -653,5 +940,5 @@ func (b *Bridge) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = w.Write(data)
 	})
-	return mux
+	return b.mw.Wrap(mux)
 }

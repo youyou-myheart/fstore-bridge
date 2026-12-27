@@ -66,3 +66,25 @@ CGO_ENABLED=1 go build -tags="fstore" -o bin/fos-ffs-bridge ./cmd/fos-ffs-bridge
 | `GET /v1/ffs/read?path=...&offset=0&length=4096` | 直接按 FFS Extent 元数据从 FStore Chunk 零拷贝读取区间字节 |
 | `GET /v1/stats` | 查看累计投影文件数、映射字节数与 `data_bytes_copied`（恒为 `0`） |
 | `GET /healthz` | 健康检查探针 |
+
+
+---
+
+## v2 Docker 与新增命令行参数
+
+```bash
+# 使用 Docker Compose 一键启动双桥服务
+docker compose -f deploy/docker-compose.yml up --build
+
+# fos-indexer 持久化状态 + 并发 Worker + DLQ + 鉴权限流
+./bin/fos-indexer \
+  --listen=:9107 --workers=4 --enable-dlq=true \
+  --fstore-master=127.0.0.1:8100 --fstore-hot-pool=default \
+  --auth-token=secret --rate-limit-rps=200
+
+# fos-ffs-bridge Protobuf 模式 + 实时 S3 事件镜像同步
+./bin/fos-ffs-bridge \
+  --listen=:9108 --meta-format=protobuf \
+  --fstore-master=127.0.0.1:8100 --fstore-hot-pool=default --fstore-cold-pool=ec_cold \
+  --fos-meta=http://127.0.0.1:9101 --sync-mount=s3-mirror
+```

@@ -1,0 +1,35 @@
+services:
+  fos-indexer:
+    build: ..
+    entrypoint: ["/usr/local/bin/fos-indexer"]
+    command:
+      - "--listen=:9107"
+      - "--fos-meta=${FOS_META_URL:-http://fos-meta:9101}"
+      - "--fos-gateway=${FOS_GATEWAY_URL:-http://fos-gateway:9100}"
+      - "--vecdb=${VECDB_URL:-http://vecdb:8080}"
+      - "--workers=4"
+      - "--enable-dlq=true"
+    environment:
+      - FSTORE_MASTER=${FSTORE_MASTER:-}
+      - FSTORE_HOT_POOL=${FSTORE_HOT_POOL:-}
+      - API_AUTH_TOKEN=${API_AUTH_TOKEN:-}
+    ports:
+      - "9107:9107"
+    restart: unless-stopped
+
+  fos-ffs-bridge:
+    build: ..
+    entrypoint: ["/usr/local/bin/fos-ffs-bridge"]
+    command:
+      - "--listen=:9108"
+      - "--meta-format=protobuf"
+      - "--sync-mount=s3-mirror"
+    environment:
+      - FSTORE_MASTER=${FSTORE_MASTER:-}
+      - FSTORE_HOT_POOL=${FSTORE_HOT_POOL:-}
+      - FSTORE_COLD_POOL=${FSTORE_COLD_POOL:-}
+      - FOS_META_URL=${FOS_META_URL:-}
+      - API_AUTH_TOKEN=${API_AUTH_TOKEN:-}
+    ports:
+      - "9108:9108"
+    restart: unless-stopped
