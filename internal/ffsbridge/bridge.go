@@ -408,7 +408,7 @@ func (b *Bridge) ReadFileZeroCopy(ctx context.Context, ffsPath string, offset, l
 	if length == 0 || offset+length > ino.Size {
 		length = ino.Size - offset
 	}
-	rows, err := b.inoGroup(ino.Ino).Scan(ctx, storage.ScanOptions{Prefix: []byte("ext/"), Limit: 4096})
+	rows, err := b.inoGroup(ino.Ino).Scan(ctx, storage.ScanOptions{Prefix: []byte("ext/"), Limit: 1024})
 	if err != nil {
 		return nil, err
 	}
@@ -478,7 +478,7 @@ func (b *Bridge) ExportFFSToFosObject(ctx context.Context, ffsPath, destBucket, 
 	if ino.FileType != "REGULAR" {
 		return FosObjectMeta{}, errors.New("can only export regular files")
 	}
-	rows, err := b.inoGroup(ino.Ino).Scan(ctx, storage.ScanOptions{Prefix: []byte("ext/"), Limit: 4096})
+	rows, err := b.inoGroup(ino.Ino).Scan(ctx, storage.ScanOptions{Prefix: []byte("ext/"), Limit: 1024})
 	if err != nil {
 		return FosObjectMeta{}, err
 	}
