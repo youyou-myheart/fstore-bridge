@@ -5,11 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"unicode"
+	"unicode/utf8"
+)
+
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
 )
 
 // Embedder converts text chunks into dense float32 vectors for vecdb.
@@ -19,66 +25,118 @@ type Embedder interface {
 }
 
 // LocalHashEmbedder is a zero-dependency deterministic feature-hashing embedder
-// (unigram + bigram signed projection + L2 normalization) that preserves lexical
-// cosine similarity and requires no external API keys for testing or air-gapped runs.
+// (unigram + bigram signed projection + L2 normalization) using inline zero-alloc
+// FNV-1a hashing and pooled accumulators.
 type LocalHashEmbedder struct {
-	dim int
+	dim  int
+	pool sync.Pool
 }
 
 func NewLocalHashEmbedder(dim int) *LocalHashEmbedder {
 	if dim <= 0 {
 		dim = 64
 	}
-	return &LocalHashEmbedder{dim: dim}
+	e := &LocalHashEmbedder{dim: dim}
+	e.pool.New = func() any {
+		buf := make([]float64, dim)
+		return &buf
+	}
+	return e
 }
 
 func (e *LocalHashEmbedder) Dim() int { return e.dim }
 
-func tokenize(s string) []string {
-	var tokens []string
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() > 0 {
-			tokens = append(tokens, strings.ToLower(cur.String()))
-			cur.Reset()
+func fnvAddByte(h uint64, b byte) uint64 {
+	h ^= uint64(b)
+	return h * fnvPrime64
+}
+
+func fnvAddLowerASCII(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
 		}
+		h ^= uint64(c)
+		h *= fnvPrime64
 	}
-	for _, r := range s {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			cur.WriteRune(r)
-		} else {
-			flush()
-			if r >= 0x4e00 && r <= 0x9fff {
-				tokens = append(tokens, string(r))
-			}
-		}
-	}
-	flush()
-	return tokens
+	return h
 }
 
 func (e *LocalHashEmbedder) Embed(_ context.Context, texts []string) ([][]float32, error) {
 	out := make([][]float32, len(texts))
+	dim := uint64(e.dim)
+
+	bufPtr := e.pool.Get().(*[]float64)
+	vec := *bufPtr
+	defer e.pool.Put(bufPtr)
+
 	for i, text := range texts {
-		vec := make([]float64, e.dim)
-		toks := tokenize(text)
-		addFeature := func(feat string, weight float64) {
-			h := fnv.New64a()
-			_, _ = h.Write([]byte(feat))
-			sum := h.Sum64()
-			idx := int(sum % uint64(e.dim))
-			sign := 1.0
-			if (sum>>63)&1 == 1 {
-				sign = -1.0
+		clear(vec)
+		var prevHash uint64
+		hasPrev := false
+
+		emit := func(tokHash uint64) {
+			// Unigram feature
+			uh := fnvAddByte(tokHash, 'u')
+			idx := uh % dim
+			if (uh>>63)&1 == 1 {
+				vec[idx] -= 1.0
+			} else {
+				vec[idx] += 1.0
 			}
-			vec[idx] += sign * weight
-		}
-		for j, tok := range toks {
-			addFeature("u:"+tok, 1.0)
-			if j+1 < len(toks) {
-				addFeature("b:"+tok+"_"+toks[j+1], 0.5)
+			// Bigram feature combining previous token hash
+			if hasPrev {
+				bh := (prevHash ^ (tokHash * fnvPrime64)) * fnvPrime64
+				bidx := bh % dim
+				if (bh>>63)&1 == 1 {
+					vec[bidx] -= 0.5
+				} else {
+					vec[bidx] += 0.5
+				}
 			}
+			prevHash = tokHash
+			hasPrev = true
 		}
+
+		// Zero-allocation single-pass tokenizer + inline FNV-1a hasher.
+		tokStart := -1
+		for pos := 0; pos < len(text); {
+			c := text[pos]
+			if c < utf8.RuneSelf {
+				isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+				if isAlnum {
+					if tokStart < 0 {
+						tokStart = pos
+					}
+				} else if tokStart >= 0 {
+					emit(fnvAddLowerASCII(fnvOffset64, text[tokStart:pos]))
+					tokStart = -1
+				}
+				pos++
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(text[pos:])
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				if r >= 0x4e00 && r <= 0x9fff {
+					if tokStart >= 0 {
+						emit(fnvAddLowerASCII(fnvOffset64, text[tokStart:pos]))
+						tokStart = -1
+					}
+					emit(fnvAddLowerASCII(fnvOffset64, text[pos:pos+size]))
+				} else if tokStart < 0 {
+					tokStart = pos
+				}
+			} else if tokStart >= 0 {
+				emit(fnvAddLowerASCII(fnvOffset64, text[tokStart:pos]))
+				tokStart = -1
+			}
+			pos += size
+		}
+		if tokStart >= 0 {
+			emit(fnvAddLowerASCII(fnvOffset64, text[tokStart:]))
+		}
+
 		var norm float64
 		for _, v := range vec {
 			norm += v * v

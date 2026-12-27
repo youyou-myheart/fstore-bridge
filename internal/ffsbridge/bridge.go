@@ -94,6 +94,11 @@ type BridgeStats struct {
 	ZeroCopyBytesRead    uint64 `json:"zero_copy_bytes_read"`
 }
 
+type cachedFileMeta struct {
+	ino     FFSInode
+	extents []FFSExtent
+}
+
 // Bridge implements a zero-copy dual-protocol metadata & read view between
 // fos (S3 Object Storage) and FFS (POSIX Parallel File System) sharing the same FStore backend.
 type Bridge struct {
@@ -101,6 +106,9 @@ type Bridge struct {
 	fosMeta storage.Group // reads/writes fos metadata if sharing the same backend
 
 	mu                  sync.Mutex
+	cacheMu             sync.RWMutex
+	fileCache           map[string]cachedFileMeta // immutable path -> (inode, sorted extents)
+	cacheMax            int
 	nextIno             atomic.Uint64
 	reqSeq              atomic.Uint64
 	projectedFiles      atomic.Uint64
@@ -108,12 +116,15 @@ type Bridge struct {
 	zeroCopyBytesMapped atomic.Uint64
 	zeroCopyReads       atomic.Uint64
 	zeroCopyBytesRead   atomic.Uint64
+	cacheHits           atomic.Uint64
 }
 
 func New(backend storage.Backend) *Bridge {
 	b := &Bridge{
-		backend: backend,
-		fosMeta: backend.Group([]byte("fos-v1")),
+		backend:   backend,
+		fosMeta:   backend.Group([]byte("fos-v1")),
+		fileCache: make(map[string]cachedFileMeta),
+		cacheMax:  4096,
 	}
 	b.nextIno.Store(100)
 	return b
@@ -329,7 +340,32 @@ func (b *Bridge) ProjectObjectToFFS(ctx context.Context, mountPrefix string, obj
 
 	b.projectedFiles.Add(1)
 	b.zeroCopyBytesMapped.Add(fileOff)
+	b.putFileCache("/"+fullPath, attr, ffsExtents)
 	return attr, ffsExtents, nil
+}
+
+func (b *Bridge) putFileCache(cleanPath string, ino FFSInode, extents []FFSExtent) {
+	if !ino.Immutable {
+		return
+	}
+	cp := append([]FFSExtent(nil), extents...)
+	sort.Slice(cp, func(i, j int) bool { return cp[i].CommitGen < cp[j].CommitGen })
+	b.cacheMu.Lock()
+	if len(b.fileCache) >= b.cacheMax {
+		clear(b.fileCache)
+	}
+	b.fileCache[cleanPath] = cachedFileMeta{ino: ino, extents: cp}
+	b.cacheMu.Unlock()
+}
+
+func (b *Bridge) getFileCache(cleanPath string) (cachedFileMeta, bool) {
+	b.cacheMu.RLock()
+	v, ok := b.fileCache[cleanPath]
+	b.cacheMu.RUnlock()
+	if ok {
+		b.cacheHits.Add(1)
+	}
+	return v, ok
 }
 
 func normalizeChunkID(raw []byte) string {
@@ -395,12 +431,37 @@ func (b *Bridge) ListDir(ctx context.Context, ffsPath string) ([]string, error) 
 // ReadFileZeroCopy reads [offset, offset+length) directly from FStore Frozen Chunks
 // using the projected FFS Extent metadata (no intermediate copy or gateway hop).
 func (b *Bridge) ReadFileZeroCopy(ctx context.Context, ffsPath string, offset, length uint64) ([]byte, error) {
-	ino, err := b.ResolvePath(ctx, ffsPath)
-	if err != nil {
-		return nil, err
-	}
-	if ino.FileType != "REGULAR" {
-		return nil, errors.New("not a regular file")
+	cleanPath := path.Clean("/" + ffsPath)
+	var ino FFSInode
+	var extents []FFSExtent
+
+	if cached, ok := b.getFileCache(cleanPath); ok {
+		ino = cached.ino
+		extents = cached.extents
+	} else {
+		var err error
+		ino, err = b.ResolvePath(ctx, cleanPath)
+		if err != nil {
+			return nil, err
+		}
+		if ino.FileType != "REGULAR" {
+			return nil, errors.New("not a regular file")
+		}
+		rows, err := b.inoGroup(ino.Ino).Scan(ctx, storage.ScanOptions{Prefix: []byte("ext/"), Limit: 1024})
+		if err != nil {
+			return nil, err
+		}
+		extents = make([]FFSExtent, 0, len(rows))
+		for _, r := range rows {
+			var ex FFSExtent
+			if json.Unmarshal(r.Value, &ex) == nil {
+				extents = append(extents, ex)
+			}
+		}
+		sort.Slice(extents, func(i, j int) bool {
+			return extents[i].CommitGen < extents[j].CommitGen
+		})
+		b.putFileCache(cleanPath, ino, extents)
 	}
 	if offset >= ino.Size {
 		return []byte{}, nil
@@ -408,21 +469,6 @@ func (b *Bridge) ReadFileZeroCopy(ctx context.Context, ffsPath string, offset, l
 	if length == 0 || offset+length > ino.Size {
 		length = ino.Size - offset
 	}
-	rows, err := b.inoGroup(ino.Ino).Scan(ctx, storage.ScanOptions{Prefix: []byte("ext/"), Limit: 1024})
-	if err != nil {
-		return nil, err
-	}
-	extents := make([]FFSExtent, 0, len(rows))
-	for _, r := range rows {
-		var ex FFSExtent
-		if json.Unmarshal(r.Value, &ex) == nil {
-			extents = append(extents, ex)
-		}
-	}
-	// Higher CommitGen wins over older overlapping extents (FFS log-structured semantics).
-	sort.Slice(extents, func(i, j int) bool {
-		return extents[i].CommitGen < extents[j].CommitGen
-	})
 
 	buf := make([]byte, length)
 	reqEnd := offset + length
