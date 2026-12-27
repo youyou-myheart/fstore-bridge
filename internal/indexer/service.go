@@ -116,16 +116,26 @@ type Config struct {
 	HTTPClient    *http.Client
 	StateBackend  storage.Backend // optional durable FMeta KV backend for rules/cursors/chunkCounts/DLQ
 	StateRoute    string          // defaults to "fos-indexer-state"
-	Workers       int             // concurrent event processing workers (default 4)
-	MaxRetries    int             // per-event retries before failing/DLQ (default 0 in strict mode)
-	EnableDLQ     bool            // isolate poison-pill failures to DLQ instead of stalling cursor
-	HTTPConfig    httpx.Config    // optional auth / rate-limit / metrics config
+	Workers         int             // concurrent event processing workers (default 4)
+	MaxRetries      int             // per-event retries before failing/DLQ (default 0 in strict mode)
+	EnableDLQ       bool            // isolate poison-pill failures to DLQ instead of stalling cursor
+	EmbedCacheItems int             // optional LRU embedding cache size (0 = default 4096, <0 = disable)
+	HTTPConfig      httpx.Config    // optional auth / rate-limit / metrics config
 }
 
 func New(cfg Config) *Service {
 	emb := cfg.Embedder
 	if emb == nil {
 		emb = NewLocalHashEmbedder(64)
+	}
+	if cfg.EmbedCacheItems >= 0 {
+		capN := cfg.EmbedCacheItems
+		if capN == 0 {
+			capN = 4096
+		}
+		if _, already := emb.(*CachedEmbedder); !already {
+			emb = NewCachedEmbedder(emb, capN)
+		}
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
@@ -851,6 +861,25 @@ func (s *Service) Handler() http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(raw)
+	})
+	mux.HandleFunc("POST /v1/rag/query", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query      string `json:"query"`
+			K          int    `json:"k"`
+			TenantID   string `json:"tenant_id,omitempty"`
+			Collection string `json:"collection,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Query == "" {
+			http.Error(w, "query is required", http.StatusBadRequest)
+			return
+		}
+		resp, err := s.RAGQuery(r.Context(), IndexRule{TenantID: req.TenantID, Collection: req.Collection}, req.Query, req.K)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
 	})
 	return s.mw.Wrap(mux)
 }

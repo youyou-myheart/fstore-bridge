@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-fos-indexer
+spec:
+  replicas: {{ .Values.indexer.replicas }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-fos-indexer
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-fos-indexer
+    spec:
+      containers:
+        - name: fos-indexer
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          command: ["/usr/local/bin/fos-indexer"]
+          args:
+            - "--listen=:{{ .Values.indexer.port }}"
+            - "--workers={{ .Values.indexer.workers }}"
+            - "--enable-dlq={{ .Values.indexer.enableDLQ }}"
+            - "--fos-meta={{ .Values.indexer.fosMetaURL }}"
+            - "--fos-gateway={{ .Values.indexer.fosGatewayURL }}"
+            - "--vecdb={{ .Values.indexer.vecdbURL }}"
+            - "--fstore-master={{ .Values.fstore.master }}"
+            - "--fstore-hot-pool={{ .Values.fstore.hotPool }}"
+          env:
+            - name: FOS_INDEXER_HOLDER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          ports:
+            - containerPort: {{ .Values.indexer.port }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.indexer.port }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-fos-ffs-bridge
+spec:
+  replicas: {{ .Values.ffsBridge.replicas }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-fos-ffs-bridge
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-fos-ffs-bridge
+    spec:
+      containers:
+        - name: fos-ffs-bridge
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          command: ["/usr/local/bin/fos-ffs-bridge"]
+          args:
+            - "--listen=:{{ .Values.ffsBridge.port }}"
+            - "--meta-format={{ .Values.ffsBridge.metaFormat }}"
+            - "--fstore-master={{ .Values.fstore.master }}"
+            - "--fstore-hot-pool={{ .Values.fstore.hotPool }}"
+            - "--fstore-cold-pool={{ .Values.fstore.coldPool }}"
+            - "--sync-mount={{ .Values.ffsBridge.syncMount }}"
+          ports:
+            - containerPort: {{ .Values.ffsBridge.port }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: {{ .Values.ffsBridge.port }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-bridge
+spec:
+  selector:
+    app: {{ .Release.Name }}-fos-ffs-bridge
+  ports:
+    - name: ffs-bridge
+      port: {{ .Values.ffsBridge.port }}
+      targetPort: {{ .Values.ffsBridge.port }}

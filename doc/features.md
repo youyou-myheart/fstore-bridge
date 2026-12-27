@@ -33,3 +33,12 @@
 - **FMeta CAS 分布式 Inode 号段分配器**：每次原子预分配 1024 个 Inode 号段（`ffs-ino-alloc`），多实例与重启零冲突。
 - **跨协议共享 Blob 引用计数与实时镜像同步**：`ProjectObjectToFFS`/`UnprojectPath` 维护 `ffs-blob-refs` 引用计数，支持 `SyncFosEventsOnce`（CLI `--fos-meta`）持续监听 `fos /v1/events` 自动投影与清理；`ReadFileZeroCopy` 采用 4 MiB 安全分片读与 `pkg/lru` 缓存。
 - **治理与部署**：全服务集成 `httpx`（鉴权/限流/Trace-ID/Prometheus 延迟直方图/TLS），新增 `Dockerfile` 与 `deploy/docker-compose.yml`。
+
+
+---
+
+## v0.3.0 RAG 溯源、FFS 深度兼容与 Kubernetes Helm
+
+- **`fos-indexer` SHA-256 向量 LRU 缓存 + RAG 重排带引用溯源**：默认启用 `CachedEmbedder`（文档局部更新时跳过未变 Chunk 的 Embedding 调用）；新增 `POST /v1/rag/query` 进行 3× 召回、去重、词法+向量混合重排，并输出带 `s3://bucket/key#chunk-N` 引用编号的 LLM 上下文块。
+- **`fos-ffs-bridge` `FFS` Inline 小文件与目录分片感知**：完整解析 `InodeAttrPB` 的 `layout_type=LAYOUT_INLINE`（直接读 `ino:<ino>/inline`，0 ChunkServer 跳数）与 `dir_shard_count > 1`（按 `fnv1a32(name)%shardCount` 路由 `dir:<ino>:<bucket>`）；新增批量投影接口 `POST /v1/project/batch`。
+- **Kubernetes Helm Chart**：新增 `deploy/helm/`（支持多副本 Leader 选主与 Protobuf 镜像配置）。

@@ -140,8 +140,15 @@ func MarshalInodePB(in FFSInode) []byte {
 	b = pbAppendVarint(b, 7, in.Size)
 	b = pbAppendVarint(b, 10, in.MtimeNS)
 	b = pbAppendVarint(b, 11, in.MtimeNS)
-	b = pbAppendVarint(b, 13, 2) // LAYOUT_EXTENT_TREE
+	layout := uint64(2) // LAYOUT_EXTENT_TREE
+	if in.Inline {
+		layout = 0 // LAYOUT_INLINE
+	}
+	b = pbAppendVarint(b, 13, layout)
 	b = pbAppendBool(b, 15, in.Immutable)
+	if in.DirShardCount > 1 {
+		b = pbAppendVarint(b, 21, uint64(in.DirShardCount))
+	}
 	b = pbAppendVarint(b, 24, in.ParentIno)
 	// Extension fields 101/102 carry optional S3 lineage (safely ignored by standard FFS clients).
 	b = pbAppendString(b, 101, in.SourceBucket)
@@ -190,9 +197,17 @@ func UnmarshalInode(raw []byte) (FFSInode, error) {
 			v, vn := binary.Uvarint(raw[pos:])
 			in.MtimeNS = v
 			pos += vn
+		case 13:
+			v, vn := binary.Uvarint(raw[pos:])
+			in.Inline = (v == 0)
+			pos += vn
 		case 15:
 			v, vn := binary.Uvarint(raw[pos:])
 			in.Immutable = v != 0
+			pos += vn
+		case 21:
+			v, vn := binary.Uvarint(raw[pos:])
+			in.DirShardCount = uint32(v)
 			pos += vn
 		case 24:
 			v, vn := binary.Uvarint(raw[pos:])

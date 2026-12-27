@@ -1,0 +1,27 @@
+image:
+  repository: ghcr.io/youyou-myheart/fstore-bridge
+  tag: "0.3.0"
+  pullPolicy: IfNotPresent
+
+fstore:
+  master: "fstore-master:8100"
+  hotPool: "default"
+  coldPool: "ec_cold"
+
+indexer:
+  replicas: 2
+  port: 9107
+  workers: 4
+  enableDLQ: true
+  fosMetaURL: "http://fos-meta:9101"
+  fosGatewayURL: "http://fos-gateway:9100"
+  vecdbURL: "http://vecdb:8080"
+
+ffsBridge:
+  replicas: 2
+  port: 9108
+  metaFormat: "protobuf"
+  syncMount: "s3-mirror"
+
+authToken: ""
+rateLimitRPS: 0

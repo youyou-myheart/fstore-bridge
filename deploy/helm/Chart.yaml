@@ -1,0 +1,6 @@
+apiVersion: v2
+name: fstore-bridge
+description: Helm chart for fos-indexer (S3->VecDB RAG) and fos-ffs-bridge (S3<->FFS zero-copy)
+type: application
+version: 0.3.0
+appVersion: "0.3.0"

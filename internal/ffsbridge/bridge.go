@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"net/url"
 	"path"
@@ -54,16 +55,18 @@ type FosObjectMeta struct {
 
 // FFSInode mirrors FFS proto/ffs_meta.proto InodeAttrPB (stored in ino:<be64(ino)>/attr).
 type FFSInode struct {
-	Ino          uint64 `json:"ino"`
-	FileType     string `json:"file_type"` // "REGULAR" | "DIRECTORY"
-	Mode         uint32 `json:"mode"`
-	Nlink        uint32 `json:"nlink"`
-	Size         uint64 `json:"size"`
-	ParentIno    uint64 `json:"parent_ino"`
-	Immutable    bool   `json:"immutable"`
-	MtimeNS      uint64 `json:"mtime_ns"`
-	SourceBucket string `json:"source_bucket,omitempty"`
-	SourceKey    string `json:"source_key,omitempty"`
+	Ino           uint64 `json:"ino"`
+	FileType      string `json:"file_type"` // "REGULAR" | "DIRECTORY"
+	Mode          uint32 `json:"mode"`
+	Nlink         uint32 `json:"nlink"`
+	Size          uint64 `json:"size"`
+	ParentIno     uint64 `json:"parent_ino"`
+	Immutable     bool   `json:"immutable"`
+	Inline        bool   `json:"inline,omitempty"`          // LAYOUT_INLINE small file (<= 4 KiB in ino:<ino>/inline)
+	DirShardCount uint32 `json:"dir_shard_count,omitempty"` // Directory sharding count (default 1)
+	MtimeNS       uint64 `json:"mtime_ns"`
+	SourceBucket  string `json:"source_bucket,omitempty"`
+	SourceKey     string `json:"source_key,omitempty"`
 }
 
 // FFSDentry mirrors FFS proto/ffs_meta.proto DentryPB (stored in dir:<be64(dir)>:00000000/d/<name>).
@@ -171,7 +174,20 @@ func (b *Bridge) inoGroup(ino uint64) storage.Group {
 }
 
 func (b *Bridge) dirGroup(dirIno uint64) storage.Group {
-	return b.backend.Group([]byte("dir:" + be64(dirIno) + ":" + be32(0)))
+	return b.dirBucketGroup(dirIno, 0)
+}
+
+func (b *Bridge) dirBucketGroup(dirIno uint64, bucket uint32) storage.Group {
+	return b.backend.Group([]byte("dir:" + be64(dirIno) + ":" + be32(bucket)))
+}
+
+func dirHashBucket(name string, shardCount uint32) uint32 {
+	if shardCount <= 1 {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	return h.Sum32() % shardCount
 }
 
 func (b *Bridge) nextReq(op string) string {
@@ -648,9 +664,22 @@ func (b *Bridge) ResolvePath(ctx context.Context, ffsPath string) (FFSInode, err
 	cur := RootIno
 	if clean != "" {
 		for _, seg := range strings.Split(clean, "/") {
-			raw, ok, err := b.dirGroup(cur).Get(ctx, []byte("d/"+seg))
+			bucket := uint32(0)
+			if curAttrRaw, ok, err := b.inoGroup(cur).Get(ctx, []byte("attr")); err == nil && ok {
+				if curIno, uerr := UnmarshalInode(curAttrRaw); uerr == nil && curIno.DirShardCount > 1 {
+					bucket = dirHashBucket(seg, curIno.DirShardCount)
+				}
+			}
+			raw, ok, err := b.dirBucketGroup(cur, bucket).Get(ctx, []byte("d/"+seg))
 			if err != nil {
 				return FFSInode{}, err
+			}
+			if !ok && bucket != 0 {
+				// Fallback to bucket 0 for non-sharded entries
+				raw, ok, err = b.dirBucketGroup(cur, 0).Get(ctx, []byte("d/"+seg))
+				if err != nil {
+					return FFSInode{}, err
+				}
 			}
 			if !ok {
 				return FFSInode{}, storage.ErrNotFound
@@ -680,13 +709,23 @@ func (b *Bridge) ListDir(ctx context.Context, ffsPath string) ([]string, error) 
 	if ino.FileType != "DIRECTORY" {
 		return nil, errors.New("not a directory")
 	}
-	rows, err := b.dirGroup(ino.Ino).Scan(ctx, storage.ScanOptions{Prefix: []byte("d/"), Limit: 1000})
-	if err != nil {
-		return nil, err
+	shards := ino.DirShardCount
+	if shards == 0 {
+		shards = 1
 	}
-	out := make([]string, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, strings.TrimPrefix(string(r.Key), "d/"))
+	seen := make(map[string]struct{})
+	for bucket := uint32(0); bucket < shards; bucket++ {
+		rows, err := b.dirBucketGroup(ino.Ino, bucket).Scan(ctx, storage.ScanOptions{Prefix: []byte("d/"), Limit: 1000})
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			seen[strings.TrimPrefix(string(r.Key), "d/")] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
 	}
 	sort.Strings(out)
 	return out, nil
@@ -731,6 +770,23 @@ func (b *Bridge) ReadFileZeroCopy(ctx context.Context, ffsPath string, offset, l
 	}
 	if length == 0 || offset+length > ino.Size {
 		length = ino.Size - offset
+	}
+
+	// Fast path: FFS LAYOUT_INLINE small files (<= 4 KiB stored directly in ino:<ino>/inline, 0 ChunkServer RPCs).
+	if len(extents) == 0 && (ino.Inline || ino.Size <= 4096) {
+		if inlineData, ok, err := b.inoGroup(ino.Ino).Get(ctx, []byte("inline")); err == nil && ok {
+			end := offset + length
+			if end > uint64(len(inlineData)) {
+				end = uint64(len(inlineData))
+			}
+			if offset >= uint64(len(inlineData)) {
+				return []byte{}, nil
+			}
+			out := append([]byte(nil), inlineData[offset:end]...)
+			b.zeroCopyReads.Add(1)
+			b.zeroCopyBytesRead.Add(uint64(len(out)))
+			return out, nil
+		}
 	}
 
 	buf := make([]byte, length)
@@ -896,6 +952,26 @@ func (b *Bridge) Handler() http.Handler {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"inode": ino, "extents": exts})
+	})
+	mux.HandleFunc("POST /v1/project/batch", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			MountPrefix string          `json:"mount_prefix"`
+			Objects     []FosObjectMeta `json:"objects"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		projected := 0
+		var errs []string
+		for _, obj := range req.Objects {
+			if _, _, err := b.ProjectObjectToFFS(r.Context(), req.MountPrefix, obj); err != nil {
+				errs = append(errs, obj.Key+": "+err.Error())
+			} else {
+				projected++
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"projected": projected, "errors": errs})
 	})
 	mux.HandleFunc("DELETE /v1/ffs/path", func(w http.ResponseWriter, r *http.Request) {
 		if err := b.UnprojectPath(r.Context(), r.URL.Query().Get("path")); err != nil {
