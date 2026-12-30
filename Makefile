@@ -1,8 +1,9 @@
 .PHONY: build vet ut e2e fault gate bench pipeline test-fstore
 
 build:
-	go build -o bin/fos-indexer ./cmd/fos-indexer
-	go build -o bin/fos-ffs-bridge ./cmd/fos-ffs-bridge
+	mkdir -p bin
+	go build -buildvcs=false -o bin/fos-indexer ./cmd/fos-indexer
+	go build -buildvcs=false -o bin/fos-ffs-bridge ./cmd/fos-ffs-bridge
 
 vet:
 	go vet ./...
